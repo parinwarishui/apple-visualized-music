@@ -18,6 +18,15 @@ private func item(_ artist: String, track: String? = nil, album: String, art: St
         #expect(attempts.map { "\($0.country) \($0.kind.rawValue)" } == ["th album", "th song", "us album", "us song"])
     }
 
+    @Test func onlyHttpsAppleImageHostsAreTrusted() {
+        func trusted(_ text: String) -> Bool { CoverSearch.isTrustedArtworkLink(text) }
+        #expect(trusted("https://is1-ssl.mzstatic.com/image/thumb/a/300x300bb.jpg"))
+        #expect(!trusted("http://is1-ssl.mzstatic.com/a.jpg"))
+        #expect(!trusted("https://evil.example.com/a.jpg"))
+        #expect(!trusted("https://mzstatic.com.evil.example/a.jpg"))
+        #expect(!trusted("https://notmzstatic.com/a.jpg"))
+    }
+
     @Test func noArtistMeansNoSearch() {
         #expect(CoverSearch.attempts(name: "Tegami", artist: "", album: "Encore", region: "TH").isEmpty)
     }

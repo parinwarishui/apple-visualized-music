@@ -10,6 +10,7 @@ import AVFoundation
 import CoreAudio
 import Observation
 import ReverbDSP
+import os
 import SwiftUI
 
 /// AVM's five "Space" presets. Each is just three numbers — decay (RT60),
@@ -260,6 +261,11 @@ final class AVMController {
 
     private let work = DispatchQueue(label: "AVM.control", qos: .userInitiated)
     private let scanQueue = DispatchQueue(label: "AVM.scan", qos: .utility)
+    /// Impulse responses are built here, so a slider drag never delays stop, rebuilds
+    /// or the other controls on `work`.
+    private let reverbBuildQueue = DispatchQueue(label: "AVM.reverb-build", qos: .userInitiated)
+    /// Number of the newest requested room; older queued builds skip themselves.
+    private let latestShape = OSAllocatedUnfairLock(initialState: 0)
     private let listenerQueue = DispatchQueue(label: "AVM.system-listener")
     @ObservationIgnored private var pipeline: TapPipeline?            // work queue only
     @ObservationIgnored private var startedAt: Date?
@@ -336,7 +342,10 @@ final class AVMController {
               numbers.count == EqualizerBands.frequencies.count else {
             return [Float](repeating: 0, count: EqualizerBands.frequencies.count)
         }
-        return numbers.map { min(max($0.floatValue, -12), 12) }
+        return numbers.map { number in
+            let gain = number.floatValue
+            return gain.isFinite ? min(max(gain, -12), 12) : 0
+        }
     }
 
     // MARK: Public actions
@@ -405,7 +414,14 @@ final class AVMController {
     private func pushReverbShape() {
         reverbShapeWork?.cancel()
         let shape = reverbShape
-        let item = DispatchWorkItem { [weak self] in self?.pipeline?.setReverbShape(shape) }
+        let number = latestShape.withLock { value -> Int in value += 1; return value }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, let processor = self.pipeline?.reverb else { return }
+            self.reverbBuildQueue.async { [weak self] in
+                guard let self, self.latestShape.withLock({ $0 }) == number else { return }
+                processor.submit(processor.makeSpectra(shape))
+            }
+        }
         reverbShapeWork = item
         work.asyncAfter(deadline: .now() + 0.04, execute: item)
     }

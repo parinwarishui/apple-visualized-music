@@ -242,7 +242,13 @@ final class Renderer {
         var sumOfSquares: Float = 0
         let sampleCount = inFrames * tapChannels
         for i in 0..<sampleCount {
-            let s = tapSamples[i]
+            var s = tapSamples[i]
+            // A NaN or infinity would stick in every filter downstream (they feed
+            // back on their own output) and silence the effects until a rebuild.
+            if !s.isFinite {
+                s = 0
+                tapSamples[i] = 0
+            }
             let a = abs(s)
             if a > peak { peak = a }
             sumOfSquares += s * s
@@ -409,13 +415,10 @@ final class TapPipeline {
         reverbMixPercent = value
         reverbProcessor?.setMix(reverbIsEnabled ? value / 100 : 0)
     }
-    func setReverbShape(_ shape: ReverbShape) {
-        guard let reverbProcessor else { return }
-        // Building the response is slow (tens of ms for a long room); this already
-        // runs on TapPipeline's work queue, never the real-time thread, and the
-        // controller already debounces slider drags before calling this.
-        reverbProcessor.submit(reverbProcessor.makeSpectra(shape))
-    }
+    /// The running reverb, for the controller to rebuild its room on a queue of its
+    /// own. Building a response takes tens of ms (more for a long room), so it must
+    /// not hold up the control queue. `makeSpectra` and `submit` are safe from any thread.
+    var reverb: ReverbProcessor? { reverbProcessor }
     func setReverbEnabled(_ enabled: Bool) {
         reverbIsEnabled = enabled
         reverbProcessor?.setMix(enabled ? reverbMixPercent / 100 : 0)
@@ -474,6 +477,7 @@ final class TapPipeline {
         dlog("Tapping process objects \(processes)")
         let tapDescription = CATapDescription(stereoMixdownOfProcesses: processes)
         tapDescription.uuid = UUID()
+        tapDescription.isPrivate = true   // visible only to this process
         tapDescription.muteBehavior = .mutedWhenTapped
         var newTap = CA.unknown
         let tapErr = AudioHardwareCreateProcessTap(tapDescription, &newTap)

@@ -48,8 +48,14 @@ struct MainWindow: View {
 
     var body: some View {
         ZStack {
-            TankView(model: tank)
-                .ignoresSafeArea()
+            if tank.isEnabled {
+                TankView(model: tank)
+                    .ignoresSafeArea()
+            } else {
+                // Dark in either appearance, since the full-window player's text is white.
+                TankPalette.neutral.water.color
+                    .ignoresSafeArea()
+            }
             // With the panel hidden, the window turns into a full-screen player.
             if heroShown {
                 NowPlayingHero(nowPlaying: nowPlaying)
@@ -73,6 +79,10 @@ struct MainWindow: View {
         }
         .onAppear {
             heroShown = !sidebarShown
+            controller.refreshPermission()
+        }
+        // Back from System Settings: show the permission the user just changed.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             controller.refreshPermission()
         }
     }
@@ -145,7 +155,23 @@ struct MainWindow: View {
 
     private var tankControls: some View {
         VStack(alignment: .leading, spacing: 6) {
-            SectionHeader(title: "Visualizer")
+            HStack {
+                SectionHeader(title: "Visualizer")
+                Spacer()
+                Toggle("Visualizer", isOn: $tank.isEnabled)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .help("Turn off to save CPU and GPU. Effects keep running.")
+            }
+            if tank.isEnabled {
+                tankSettings
+            }
+        }
+    }
+
+    private var tankSettings: some View {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
                 Text("Style")
                     .font(.callout)
@@ -538,6 +564,10 @@ struct NowPlayingView: View {
             )
             .controlSize(.small)
             .disabled(!nowPlaying.canControl || duration <= 0)
+            // A drag cut short by the slider being disabled never reports its end.
+            .onChange(of: nowPlaying.canControl) { _, canControl in
+                if !canControl { scrubPosition = nil }
+            }
             Text(duration > 0 ? "-" + PlaybackClock.format(duration - position) : "")
                 .frame(width: 44, alignment: .leading)
         }
@@ -770,6 +800,7 @@ struct EQBandSlider: View {
                 .foregroundStyle(.secondary)
 
             Slider(value: $gain, in: -12...12)
+                .accessibilityLabel("\(label) hertz band gain")
                 .frame(width: 84)
                 .rotationEffect(.degrees(-90))
                 .frame(width: 28, height: 84)

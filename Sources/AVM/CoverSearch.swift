@@ -40,6 +40,20 @@ enum CoverSearch {
         let results: [CoverSearchItem]
     }
 
+    /// Largest search reply and cover image accepted, in bytes.
+    static let maxSearchBytes = 1_000_000
+    static let maxImageBytes = 8_000_000
+
+    static func isTrustedArtworkLink(_ link: String) -> Bool {
+        URL(string: link).map(isTrustedArtworkURL) ?? false
+    }
+
+    /// Artwork is only fetched over https from Apple's image host.
+    static func isTrustedArtworkURL(_ url: URL) -> Bool {
+        guard url.scheme == "https", let host = url.host?.lowercased() else { return false }
+        return host == "mzstatic.com" || host.hasSuffix(".mzstatic.com")
+    }
+
     /// Store regions to search, in order: the Mac's region, then the US store.
     static func countries(region: String?) -> [String] {
         var countries: [String] = []

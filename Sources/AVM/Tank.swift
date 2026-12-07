@@ -87,6 +87,16 @@ final class TankModel {
     /// change redraws the window background.
     private(set) var tint = AmbientTint.color(.neutral, time: 0)
 
+    /// Off, to save CPU and GPU when only the effects are wanted: the window
+    /// drops `TankView`, which stops the timer, and shows still water instead.
+    var isEnabled: Bool = UserDefaults.standard.object(forKey: Keys.enabled) as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(isEnabled, forKey: Keys.enabled)
+            // Nothing updates the tint while off, so don't leave one song's colour behind.
+            if !isEnabled { tint = AmbientTint.color(.neutral, time: 0) }
+        }
+    }
+
     /// The visualizer style. Set by the menu under the tank.
     var mode: TankMode = TankMode(rawValue: UserDefaults.standard.string(forKey: Keys.mode) ?? "") ?? .bokeh {
         didSet { UserDefaults.standard.set(mode.rawValue, forKey: Keys.mode) }
@@ -107,6 +117,7 @@ final class TankModel {
     static let tintInterval = 6
 
     private enum Keys {
+        static let enabled = "tankEnabled"
         static let focus = "tankFocus"
         static let speed = "tankSpeed"
         static let mode = "tankMode"

@@ -57,6 +57,12 @@ final class MusicNowPlaying {
     @ObservationIgnored private var holdShuffleUntil = 0.0
     @ObservationIgnored private var holdRepeatUntil = 0.0
     @ObservationIgnored private var emptyReadRetries = 0
+    /// Only one playhead read is ever queued, so a Music that has stopped answering
+    /// (each Apple Event waits up to 5 s) can't pile up a backlog of reads.
+    @ObservationIgnored private var readingPlayback = false
+    /// Bumped by anything that moves the playhead (seek, skip). A read that began
+    /// before it is out of date and is dropped, not applied over the new position.
+    @ObservationIgnored private var playbackEpoch = 0
     /// Until then, the playhead is re-read every tick (see `resyncTicks`).
     @ObservationIgnored private var closeWatchUntil = 0.0
     /// Every Apple Event to Music goes through this queue, in order, off the main thread.
@@ -240,8 +246,16 @@ final class MusicNowPlaying {
 
     /// Playhead, length, shuffle and repeat.
     private func readPlayback() {
+        guard !readingPlayback else { return }
+        readingPlayback = true
+        let epoch = playbackEpoch
         perform({ (try MusicEvents.playback(), CACurrentMediaTime()) },
-                then: { [weak self] in self?.applyPlayback($0.0, readAt: $0.1) })
+                then: { [weak self] in
+                    guard let self else { return }
+                    self.readingPlayback = false
+                    if epoch == self.playbackEpoch { self.applyPlayback($0.0, readAt: $0.1) }
+                },
+                failed: { [weak self] in self?.readingPlayback = false })
     }
 
     /// `readAt` is when Music answered, so the playhead lines up with the clock.
@@ -306,17 +320,20 @@ final class MusicNowPlaying {
     /// Like Music's own back button: restarts the song, or goes back if it just started.
     func previous() {
         guard ensureControl() else { return }
+        playbackEpoch += 1
         send { try MusicEvents.backTrack() }
     }
 
     func next() {
         guard ensureControl() else { return }
+        playbackEpoch += 1
         send { try MusicEvents.nextTrack() }
     }
 
     func seek(to seconds: Double) {
         guard ensureControl() else { return }
         let at = CACurrentMediaTime()
+        playbackEpoch += 1
         clock.jump(to: seconds, playing: isPlaying, at: at)
         closeWatchUntil = at + Self.closeWatchSeconds   // seeking a stream rebuffers
         send { try MusicEvents.seek(to: seconds) }
@@ -361,8 +378,14 @@ final class MusicNowPlaying {
     /// Runs `work` on `eventQueue` and hands its result to `then` on the main
     /// thread. Skipped if Music isn't running (an Apple Event would launch it);
     /// a failure is logged, and a revoked permission noted.
-    private func perform<T>(_ work: @escaping () throws -> T, then: @escaping (T) -> Void) {
-        guard isRunning, AudioSources.isRunning(bundleID: Self.bundleID) else { return }
+    /// `failed` runs on the main thread whenever `then` won't (Music not running,
+    /// or the event failed).
+    private func perform<T>(_ work: @escaping () throws -> T, then: @escaping (T) -> Void,
+                            failed: (() -> Void)? = nil) {
+        guard isRunning, AudioSources.isRunning(bundleID: Self.bundleID) else {
+            failed?()
+            return
+        }
         eventQueue.async { [weak self] in
             do {
                 let result = try work()
@@ -370,8 +393,10 @@ final class MusicNowPlaying {
             } catch {
                 let code = (error as? MusicEvents.Failure)?.code ?? 0
                 dlog("Music event failed (\(code))")
-                guard code == Int(errAEEventNotPermitted) else { return }
-                DispatchQueue.main.async { self?.markDenied() }
+                DispatchQueue.main.async {
+                    failed?()
+                    if code == Int(errAEEventNotPermitted) { self?.markDenied() }
+                }
             }
         }
     }
@@ -413,15 +438,17 @@ final class MusicNowPlaying {
             return
         }
         let tryNext = { fetchCover(attempts.dropFirst(), completion: completion) }
-        URLSession.shared.dataTask(with: attempt.url) { data, _, _ in
-            let items = data.flatMap { try? JSONDecoder().decode(CoverSearch.Response.self, from: $0) }?.results ?? []
+        coverSession.dataTask(with: attempt.url) { data, response, _ in
+            let items = Self.body(data, response, limit: CoverSearch.maxSearchBytes)
+                .flatMap { try? JSONDecoder().decode(CoverSearch.Response.self, from: $0) }?.results ?? []
             guard let link = CoverSearch.bestArtwork(in: items, kind: attempt.kind, artist: attempt.artist, title: attempt.title),
-                  let imageURL = URL(string: link) else {
+                  let imageURL = URL(string: link), CoverSearch.isTrustedArtworkURL(imageURL) else {
                 tryNext()
                 return
             }
-            URLSession.shared.dataTask(with: imageURL) { imageData, _, _ in
-                if let cover = imageData.flatMap({ cover(fromImage: $0) }) {
+            coverSession.dataTask(with: imageURL) { imageData, imageResponse, _ in
+                let bytes = Self.body(imageData, imageResponse, limit: CoverSearch.maxImageBytes)
+                if let cover = bytes.flatMap({ cover(fromImage: $0) }) {
                     completion(cover, "\(attempt.country) store, \(attempt.kind.rawValue) search")
                 } else {
                     tryNext()
@@ -432,6 +459,21 @@ final class MusicNowPlaying {
 
     // MARK: Helpers
 
+    /// No disk cache (nothing about what you listen to is kept), and a short timeout.
+    private static let coverSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 10
+        configuration.timeoutIntervalForResource = 30
+        return URLSession(configuration: configuration)
+    }()
+
+    /// The body of a successful (HTTP 200) response no bigger than `limit`.
+    private static func body(_ data: Data?, _ response: URLResponse?, limit: Int) -> Data? {
+        guard let data, data.count <= limit,
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return data
+    }
+
     private static func cover(fromImage data: Data) -> Cover? {
         guard let colours = evidentColors(fromImage: data) else { return nil }
         return Cover(palette: TankPalette(first: colours.0, second: colours.1, third: colours.2), image: NSImage(data: data))
@@ -439,8 +481,15 @@ final class MusicNowPlaying {
 
     /// The cover shrunk to 32 × 32 sRGB pixels, then its three most evident colours.
     static func evidentColors(fromImage data: Data) -> (RGB, RGB, RGB)? {
+        // Decode a small version straight away, not the full-size cover (which can be
+        // thousands of pixels square and tens of megabytes decoded).
+        let thumbnail: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 128
+        ]
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnail as CFDictionary),
               let sRGB = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
         let side = 32
         var bytes = [UInt8](repeating: 0, count: side * side * 4)
